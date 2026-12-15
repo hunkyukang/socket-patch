@@ -789,11 +789,13 @@ fn restore_table_keys(
     drifted
 }
 
-/// [`restore_table`] on a header table, with each table-valued key it put
-/// back (vendoring had removed it) returned to its slot in `original`'s
-/// key order instead of the end. The copied sub-tables drop the positions
+/// [`restore_table`] on a header table, with each key it put back
+/// (vendoring had removed it) returned to its slot in `original`'s key
+/// order instead of the end: a restored table (#1623), and equally a
+/// restored value such as a uv script lock's `sdist`, which uv writes
+/// above `wheels` (#2522). The copied sub-tables drop the positions
 /// they had in the recorded text, which mean nothing among the live
-/// table's (#1623), so they print right after the table before them.
+/// table's, so they print right after the table before them.
 fn restore_header_table(live: &mut Table, original: &dyn TableLike, new: &dyn TableLike) -> bool {
     fn unplace(item: &mut Item) {
         let tables: Vec<&mut Table> = match item {
@@ -808,10 +810,7 @@ fn restore_header_table(live: &mut Table, original: &dyn TableLike, new: &dyn Ta
     }
     let mut inserted = Vec::new();
     let drifted = restore_table_keys(live, original, new, &mut inserted);
-    inserted.retain(|key| {
-        live.get(key)
-            .is_some_and(|item| item.is_table() || item.is_array_of_tables())
-    });
+    inserted.retain(|key| live.contains_key(key));
     if inserted.is_empty() {
         return drifted;
     }
@@ -2280,6 +2279,41 @@ mod tests {
         assert_eq!(restored, LOCK);
     }
 
+    /// #2522: a script lock as uv writes it (`uv lock --script`) records
+    /// each registry package's `sdist` before `wheels`. Vendoring removes
+    /// `sdist`; undoing one package while another stays vendored restores
+    /// the entry key by key, and the restored `sdist` value must return to
+    /// its original slot, not land below `wheels`. Two packages vendored
+    /// in the scan's order and reverted in the same order (what `rollback`
+    /// does) must give the lock back byte for byte.
+    #[test]
+    fn uv_script_lock_two_package_reverts_restore_the_lock() {
+        const UV_SCRIPT_LOCK: &str = "version = 1\nrevision = 3\nrequires-python = \">=3.9\"\n\n[manifest]\nrequirements = [\n    { name = \"idna\", specifier = \"==3.7\" },\n    { name = \"six\", specifier = \"==1.16.0\" },\n]\n\n[[package]]\nname = \"idna\"\nversion = \"3.7\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/21/ed/idna-3.7.tar.gz\", hash = \"sha256:028f\", size = 189575, upload-time = \"2024-04-11T03:34:43.276Z\" }\nwheels = [\n    { url = \"https://files.pythonhosted.org/packages/e5/3e/idna-3.7-py3-none-any.whl\", hash = \"sha256:82fe\", size = 66836, upload-time = \"2024-04-11T03:34:41.447Z\" },\n]\n\n[[package]]\nname = \"six\"\nversion = \"1.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/71/39/six-1.16.0.tar.gz\", hash = \"sha256:1e61\", size = 34041, upload-time = \"2021-05-05T14:18:18.379Z\" }\nwheels = [\n    { url = \"https://files.pythonhosted.org/packages/d9/5a/six-1.16.0-py2.py3-none-any.whl\", hash = \"sha256:8abb\", size = 11053, upload-time = \"2021-05-05T14:18:17.237Z\" },\n]\n";
+        let first = rewrite_python_lock(
+            UV_SCRIPT_LOCK,
+            "idna",
+            "3.7",
+            ArtifactSource::Path(".socket/vendor/idna-3.7-py3-none-any.whl"),
+            "first",
+        )
+        .unwrap()
+        .unwrap();
+        let both = rewrite_python_lock(
+            &first,
+            "six",
+            "1.16.0",
+            ArtifactSource::Path(".socket/vendor/six-1.16.0-py2.py3-none-any.whl"),
+            "second",
+        )
+        .unwrap()
+        .unwrap();
+        let (second_only, drifted) = restore_document(&both, UV_SCRIPT_LOCK, &first).unwrap();
+        assert!(!drifted);
+        let (restored, drifted) = restore_document(&second_only, &first, &both).unwrap();
+        assert!(!drifted);
+        assert_eq!(restored, UV_SCRIPT_LOCK);
+    }
+
     /// #1623: `pip lock` writes each wheel as a `[[packages.wheels]]` table
     /// with a `[packages.wheels.hashes]` sub-table. Restoring one package's
     /// wheels while a later package is still vendored must print them under
@@ -2578,13 +2612,15 @@ mod tests {
         let (restored, drifted) = restore_document(&live, &original, &new).unwrap();
         assert!(drifted);
         assert_eq!(restored, live);
-        // The vendored row itself, edited only elsewhere, still reverts.
+        // The vendored row itself, edited only elsewhere, still reverts,
+        // with the restored `specifier` back in its original slot, ahead
+        // of the `marker` added after vendoring (#2522).
         let live = tables("path = \".socket/vendor/pypi/u/six.whl\"\nmarker = \"x\"\n");
         let (restored, drifted) = restore_document(&live, &original, &new).unwrap();
         assert!(!drifted, "{restored}");
         assert_eq!(
             restored,
-            tables("marker = \"x\"\nspecifier = \"==1.16.0\"\n")
+            tables("specifier = \"==1.16.0\"\nmarker = \"x\"\n")
         );
     }
 
