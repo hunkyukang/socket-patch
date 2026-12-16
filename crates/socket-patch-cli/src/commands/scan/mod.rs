@@ -1821,10 +1821,10 @@ fn project_dirs(
 ) -> Result<Vec<(PathBuf, bool)>, (&'static str, String)> {
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
     for raw in paths {
-        let joined = cwd.join(raw);
         if raw.contains(['*', '?', '[']) {
-            let pattern = joined.to_string_lossy().into_owned();
-            let matches = glob::glob(&pattern).map_err(|e| {
+            // Only the user's PATH is a pattern. --cwd is a literal directory.
+            let pattern = PathBuf::from(glob::Pattern::escape(&cwd.to_string_lossy())).join(raw);
+            let matches = glob::glob(&pattern.to_string_lossy()).map_err(|e| {
                 (
                     "path_glob_invalid",
                     format!("invalid path pattern `{raw}`: {e}"),
@@ -1843,10 +1843,12 @@ fn project_dirs(
                     format!("`{raw}` matches no directory"),
                 ));
             }
-        } else if joined.is_dir() {
-            dirs.push((joined, true));
         } else {
-            return Err(("path_not_directory", format!("`{raw}` is not a directory")));
+            let joined = cwd.join(raw);
+            if !joined.is_dir() {
+                return Err(("path_not_directory", format!("`{raw}` is not a directory")));
+            }
+            dirs.push((joined, true));
         }
     }
     // A directory both named and matched counts as named.
@@ -5041,6 +5043,26 @@ mod tests {
         let err = project_dirs(tmp.path(), &["x[".into()]).unwrap_err();
         assert_eq!(err.0, "path_glob_invalid");
         assert!(err.1.contains("invalid path pattern"));
+    }
+
+    #[test]
+    fn project_dirs_treat_cwd_literally_in_globs() {
+        for (name, decoy) in [
+            ("[brand]", "b"),
+            #[cfg(not(windows))]
+            ("site*", "site-other"),
+            #[cfg(not(windows))]
+            ("site?", "site1"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().join(name);
+            let real = cwd.join("packages/real");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::create_dir_all(tmp.path().join(decoy).join("packages/decoy")).unwrap();
+
+            let got = project_dirs(&cwd, &["packages/*".into()]).unwrap();
+            assert_eq!(got, [(real, false)]);
+        }
     }
 
     #[test]
